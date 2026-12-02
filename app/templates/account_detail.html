@@ -50,6 +50,10 @@
     {% else %}
     <button class="btn danger-btn" type="button" onclick="markAbnormal({{ account.id }}, '{{ account.phone }}')">标记异常</button>
     {% endif %}
+    <button class="btn ghost" type="button"
+            onclick="correctBalance({{ account.id }}, '{{ account.phone }}', {{ flags.balance }})">修正余额</button>
+    <button class="btn ghost" type="button"
+            onclick="suggestDailyCost({{ account.id }}, '{{ account.phone }}')">推算日扣费</button>
     <a class="btn ghost" href="/accounts/{{ account.id }}/edit">编辑</a>
     <a class="btn ghost" href="/">返回列表</a>
   </div>
@@ -180,6 +184,61 @@
     {% endif %}
   </section>
 </div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>余额对账</h2>
+    <div class="toolbar-right">
+      <button class="btn ghost" type="button"
+              onclick="correctBalance({{ account.id }}, '{{ account.phone }}', {{ flags.balance }})">修正余额</button>
+      <button class="btn primary" type="button"
+              onclick="suggestDailyCost({{ account.id }}, '{{ account.phone }}')">推算日扣费</button>
+    </div>
+  </div>
+
+  {% if suggestion.ok %}
+  <div class="alert info">
+    按对账历史反推，这个账号真实每天扣 <strong>¥{{ suggestion.candidate|money }}</strong>
+    {%- if not suggestion.consistent %}（几段区间算出来不太一致，建议人工核对）{% endif %}
+    {%- if account.daily_cost > 0 %} · 当前已固定为 ¥{{ account.daily_cost|money }}/天
+    {%- else %} · 当前仍按「月费 ÷ 当月天数」算（{{ suggestion.formula_daily|money }}/天）{% endif %}
+  </div>
+  {% else %}
+  <p class="muted small">{{ suggestion.reason }}。
+    记两次余额对账（选不同日期、填平台上的真实余额）就能反推了。</p>
+  {% endif %}
+
+  {% if corrections %}
+  <div class="table-scroll">
+    <table class="table table-dense">
+      <thead>
+        <tr>
+          <th>对账日期</th>
+          <th class="num">真实余额</th>
+          <th class="num">系统当时记的</th>
+          <th class="num">差额</th>
+          <th>备注</th>
+          <th>提交时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in corrections %}
+        <tr>
+          <td class="nowrap">{{ c.day }}</td>
+          <td class="num">¥{{ c.balance|money }}</td>
+          <td class="num">¥{{ c.booked_balance|money }}</td>
+          <td class="num {{ 'neg' if c.diff < 0 }}">{{ '+' if c.diff > 0 }}{{ c.diff|money }}</td>
+          <td>{{ c.note or '—' }}</td>
+          <td class="muted nowrap">{{ c.created_at|datetime }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty small">还没有做过余额对账。点右上角「修正余额」，把平台上的真实余额填进来。</div>
+  {% endif %}
+</section>
 
 <section class="panel">
   <div class="panel-head">

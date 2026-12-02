@@ -16,6 +16,7 @@ from .models import (
     ABNORMAL_REASONS,
     Account,
     AppSetting,
+    BalanceCorrection,
     DailyIncome,
     Reminder,
     Transaction,
@@ -425,6 +426,189 @@ def apply_transaction(
     refresh_account_reminders(db, account)
     db.commit()
     return transaction
+
+
+# --------------------------------------------------------------------------
+# 余额对账：修正余额 + 反推真实每日扣费
+# --------------------------------------------------------------------------
+
+def parse_day(value) -> date | None:
+    """把 YYYY-MM-DD 解析成日期，解析不了返回 None。"""
+    text = (value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def record_balance_correction(
+    db: Session,
+    account: Account,
+    actual_balance,
+    day=None,
+    note: str = "",
+) -> BalanceCorrection:
+    """记一次余额对账，并把系统余额改成真实值。
+
+    只改余额，**不动累计充值**（累计充值只记你真金白银付过的钱）。
+    同时留一笔「调整」流水，账目可追溯。
+    """
+    actual = money(actual_balance)
+    if actual < 0:
+        raise ValueError("余额不能是负数")
+    day_str = (day or "").strip() or date.today().strftime("%Y-%m-%d")
+    if parse_day(day_str) is None:
+        raise ValueError("对账日期格式不对，要 YYYY-MM-DD")
+
+    booked = money(account.balance)
+    correction = BalanceCorrection(
+        account_id=account.id,
+        balance=actual,
+        booked_balance=booked,
+        diff=money(actual - booked),
+        day=day_str,
+        note=(note or "").strip(),
+    )
+    db.add(correction)
+
+    # TX_ADJUST 的语义是「把余额设成给定值」
+    account.balance = actual
+    db.add(
+        Transaction(
+            account_id=account.id,
+            kind=TX_ADJUST,
+            amount=actual,
+            period=current_period(),
+            note=f"对账修正（{day_str}）",
+        )
+    )
+    refresh_account_reminders(db, account)
+    db.commit()
+    return correction
+
+
+def list_corrections(db: Session, account: Account, limit: int = 50) -> list[BalanceCorrection]:
+    """这个账号的对账历史，新的在前。"""
+    return (
+        db.query(BalanceCorrection)
+        .filter(BalanceCorrection.account_id == account.id)
+        .order_by(BalanceCorrection.day.desc(), BalanceCorrection.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+def correction_intervals(db: Session, account: Account) -> list[dict]:
+    """把对账记录排好序，算出每两段之间的「余额落差 → 真实日扣费」候选。
+
+    口径：
+        真实日扣费 = (前次真实余额 − 本次真实余额 + 期间系统记的充值) ÷ 间隔天数
+
+    「期间系统记的充值」要加回来：余额涨上去的那部分是你充的钱，不是平台返的，
+    不扣掉的话日扣费会被算低。窗口取 (前次日期, 本次日期]，开号送的 500 落在
+    前次日期当天，天然被排除在外，不会重复计算。
+    """
+    rows = (
+        db.query(BalanceCorrection)
+        .filter(BalanceCorrection.account_id == account.id)
+        .order_by(BalanceCorrection.day.asc(), BalanceCorrection.id.asc())
+        .all()
+    )
+    txs = db.query(Transaction).filter(Transaction.account_id == account.id).all()
+
+    out: list[dict] = []
+    for older, newer in zip(rows, rows[1:]):
+        d1 = parse_day(older.day)
+        d2 = parse_day(newer.day)
+        if d1 is None or d2 is None:
+            continue
+        span = (d2 - d1).days
+        if span <= 0:
+            continue
+
+        recharged = Decimal("0.00")
+        charged = Decimal("0.00")
+        for tx in txs:
+            tx_day = tx.created_at.date() if tx.created_at else None
+            if tx_day is None or not (d1 < tx_day <= d2):
+                continue
+            amount = money(tx.amount)
+            if tx.kind == TX_RECHARGE:
+                recharged = money(recharged + amount)
+            elif tx.kind == TX_CHARGE:
+                charged = money(charged + amount)
+
+        drop = money(money(older.balance) - money(newer.balance))
+        implied = money((drop + recharged) / span)
+        out.append(
+            {
+                "from_day": older.day,
+                "to_day": newer.day,
+                "days": span,
+                "balance_from": money(older.balance),
+                "balance_to": money(newer.balance),
+                "recharged": recharged,
+                "charged": charged,
+                "drop": drop,
+                "implied_daily": implied,
+                # 负数意味着这段时间余额不降反升：多半有你没记进系统的充值
+                "anomaly": implied < 0,
+            }
+        )
+    return out
+
+
+def suggest_daily_cost(db: Session, account: Account) -> dict:
+    """反推这个账号真实每天扣多少钱（纯算法，不碰 AI）。
+
+    至少要两次对账记录才推得出来。返回结构里 candidate 是算法给的数，
+    页面拿它去问 AI 复核。
+    """
+    intervals = correction_intervals(db, account)
+    if not intervals:
+        return {
+            "ok": False,
+            "reason": "还推不出来：至少需要两次余额对账记录（现在只有一条或没有）",
+            "intervals": [],
+            "candidate": None,
+            "current_daily": money(account.daily_cost),
+            "formula_daily": daily_amount(account, date.today()),
+        }
+
+    latest = intervals[-1]
+    candidate = latest["implied_daily"]
+    consistent = all(
+        item["implied_daily"] == candidate for item in intervals if not item["anomaly"]
+    )
+    return {
+        "ok": True,
+        "reason": "",
+        "intervals": intervals,
+        "candidate": candidate,
+        "consistent": consistent,
+        "current_daily": money(account.daily_cost),
+        "formula_daily": daily_amount(account, date.today()),
+    }
+
+
+def apply_daily_cost(db: Session, account: Account, value) -> Decimal:
+    """把推算出来的日扣费固定到账号上。
+
+    固定之后，这个账号就不再按「月费 ÷ 当月天数」算，月份天数变化也不会再漂。
+    传 0 或空 = 取消固定，回到按月费分摊。
+    """
+    daily = money(value)
+    if daily < 0:
+        raise ValueError("每日扣费不能是负数")
+    account.daily_cost = daily
+    # 提醒文案里带着「每日扣 X 元」，日扣费一改，提醒要跟着重算
+    refresh_account_reminders(db, account)
+    db.commit()
+    return daily
 
 
 # --------------------------------------------------------------------------

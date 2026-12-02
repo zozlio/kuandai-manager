@@ -20,6 +20,7 @@ from .models import (
     Account,
     AccountGroup,
     AppSetting,
+    BalanceCorrection,
     DailyIncome,
     Reminder,
     STATUS_LABELS,
@@ -161,6 +162,40 @@ def incomes_csv(db: Session) -> str:
     return to_csv(header, rows)
 
 
+def corrections_csv(db: Session) -> str:
+    """余额对账记录导出。"""
+    header = [
+        "对账日期",
+        "提交时间",
+        "手机号",
+        "宽带账号",
+        "真实余额",
+        "系统当时记的",
+        "差额",
+        "备注",
+    ]
+    rows = []
+    for c in (
+        db.query(BalanceCorrection)
+        .order_by(BalanceCorrection.day.desc(), BalanceCorrection.id.desc())
+        .all()
+    ):
+        account = db.get(Account, c.account_id)
+        rows.append(
+            [
+                c.day,
+                _fmt_dt(c.created_at),
+                account.phone if account else "",
+                account.broadband_account if account else "",
+                _money(c.balance),
+                _money(c.booked_balance),
+                _money(c.diff),
+                c.note,
+            ]
+        )
+    return to_csv(header, rows)
+
+
 def transactions_csv(db: Session) -> str:
     header = ["时间", "手机号", "类型", "金额", "归属月份", "备注"]
     rows = []
@@ -222,6 +257,7 @@ def backup_json(db: Session) -> str:
             "daily_incomes": _dump_model_rows(db, DailyIncome),
             "transactions": _dump_model_rows(db, Transaction),
             "reminders": _dump_model_rows(db, Reminder),
+            "balance_corrections": _dump_model_rows(db, BalanceCorrection),
             "users": _dump_model_rows(db, User),
             "app_settings": _dump_model_rows(db, AppSetting),
         },

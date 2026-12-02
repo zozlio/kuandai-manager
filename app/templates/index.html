@@ -40,7 +40,7 @@
     <div class="kpi-sub">近 {{ dashboard.days }} 天共 ¥{{ dashboard.window_total|money }}</div>
   </div>
   <div class="kpi">
-    <div class="kpi-label">今日每日扣费</div>
+    <div class="kpi-label">今日扣费</div>
     <div class="kpi-value num" data-count>¥{{ dashboard.today_cost|money }}</div>
     <div class="kpi-sub">所有宽带账号合计</div>
   </div>
@@ -65,7 +65,7 @@
 </section>
 
 <p class="autobill-note">
-  <strong>自动扣费</strong> 每天 00:05（服务器时区）自动跑一次，右上角可「立即巡检」。
+  <strong>自动扣费</strong> 每天 00:05（服务器时区）跑一次，右上角可「立即巡检」。
   <span class="autobill-tip" tabindex="0" role="button" aria-label="自动扣费说明">?
     <span class="tip-body">
       每天凌晨 <b>00:05</b>（服务器时区）自动跑一次：按「每日扣费」或月费分摊的金额从余额里扣一笔并记流水；
@@ -115,7 +115,7 @@
   <div class="toolbar">
     <form method="get" action="/" class="search-form">
       <input type="text" name="keyword" value="{{ keyword }}"
-             placeholder="搜索手机号 / 宽带账号 / 机房 / 平台 / 节点号 / 注册人 / 备注">
+             placeholder="搜索手机号 / 宽带账号 / 机房 / 备注">
       <input type="hidden" name="status" value="{{ status }}">
       <input type="hidden" name="tab" value="{{ tab }}">
       <button class="btn" type="submit">搜索</button>
@@ -210,6 +210,9 @@
             {% if row.flags.daily and row.flags.daily > 0 %}
             <div class="muted small">约可用 {{ (row.flags.balance / row.flags.daily)|round(0, 'floor')|int }} 天</div>
             {% endif %}
+            {% if row.last_correction %}
+            <div class="muted small" title="最近一次余额对账">对账 {{ row.last_correction }}</div>
+            {% endif %}
           </td>
           <td class="num">¥{{ row.account.total_recharged|money }}</td>
           <td title="{{ row.account.registrant or '' }}"><span class="clip">{{ row.account.registrant or '—' }}</span></td>
@@ -236,6 +239,8 @@
               <a role="menuitem" href="/accounts/{{ row.account.id }}/edit">编辑</a>
               <button type="button" role="menuitem" class="charge-btn"
                       onclick="rechargeAccount({{ row.account.id }}, '{{ row.account.phone }}', {{ row.flags.balance }}, {{ row.account.total_recharged }}, {{ row.flags.daily }})">充值</button>
+              <button type="button" role="menuitem"
+                      onclick="correctBalance({{ row.account.id }}, '{{ row.account.phone }}', {{ row.flags.balance }})">修正余额</button>
               <hr>
               {% if tab == 'normal' %}
               <button type="button" role="menuitem" class="ra-danger"
@@ -274,39 +279,4 @@
   </div>
   {% endif %}
 </section>
-{% endblock %}
-
-{% block scripts %}
-<script>
-  // 标记异常 / 恢复正常 的弹窗在 base.html 里定义好了，这里直接用。
-
-  // 「⋯」操作菜单：点击开合，点外面 / 执行动作 / Esc 都关掉
-  (function () {
-    const menus = document.querySelectorAll('.row-actions');
-    const closeAll = (except) => {
-      menus.forEach((m) => {
-        if (m !== except) {
-          m.classList.remove('open');
-          const b = m.querySelector('.ra-btn');
-          if (b) b.setAttribute('aria-expanded', 'false');
-        }
-      });
-    };
-    menus.forEach((m) => {
-      const btn = m.querySelector('.ra-btn');
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const wasOpen = m.classList.contains('open');
-        closeAll(m);
-        m.classList.toggle('open', !wasOpen);
-        btn.setAttribute('aria-expanded', String(!wasOpen));
-      });
-      m.querySelectorAll('.ra-menu button, .ra-menu a').forEach((el) => {
-        el.addEventListener('click', () => closeAll());
-      });
-    });
-    document.addEventListener('click', () => closeAll());
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAll(); });
-  })();
-</script>
 {% endblock %}

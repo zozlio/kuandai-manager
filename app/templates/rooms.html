@@ -23,7 +23,7 @@
     <div class="kpi-sub">统计日 {{ day }}</div>
   </div>
   <div class="kpi">
-    <div class="kpi-label">今日每日扣费</div>
+    <div class="kpi-label">今日扣费</div>
     <div class="kpi-value" data-count>¥{{ today_cost|money }}</div>
     <div class="kpi-sub">所有宽带账号合计</div>
   </div>
@@ -46,7 +46,7 @@
       <button class="btn" type="submit">看这天</button>
     </form>
     <div class="toolbar-right">
-      <span class="muted">点「记收入」录入某条宽带某天的收入</span>
+      <span class="muted">点「记收入」给某条宽带记当天收入</span>
     </div>
   </div>
 
@@ -195,34 +195,7 @@
 
 {% block scripts %}
 <script>
-  // 「⋯」操作菜单：点击开合，点外面 / 执行动作 / Esc 都关掉
-  (function () {
-    const menus = document.querySelectorAll('.row-actions');
-    const closeAll = (except) => {
-      menus.forEach((m) => {
-        if (m !== except) {
-          m.classList.remove('open');
-          const b = m.querySelector('.ra-btn');
-          if (b) b.setAttribute('aria-expanded', 'false');
-        }
-      });
-    };
-    menus.forEach((m) => {
-      const btn = m.querySelector('.ra-btn');
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const wasOpen = m.classList.contains('open');
-        closeAll(m);
-        m.classList.toggle('open', !wasOpen);
-        btn.setAttribute('aria-expanded', String(!wasOpen));
-      });
-      m.querySelectorAll('.ra-menu button, .ra-menu a').forEach((el) => {
-        el.addEventListener('click', () => closeAll());
-      });
-    });
-    document.addEventListener('click', () => closeAll());
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAll(); });
-  })();
+  // 「⋯」操作菜单的开关和定位在 base.html 的共享组件里，这里只放本页自己的动作。
 
   window.recordIncome = async function (accountId, phone, day) {
     const result = await showModal({

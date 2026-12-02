@@ -167,6 +167,9 @@ class Account(Base):
     incomes: Mapped[list["DailyIncome"]] = relationship(
         back_populates="account", cascade="all, delete-orphan"
     )
+    corrections: Mapped[list["BalanceCorrection"]] = relationship(
+        back_populates="account", cascade="all, delete-orphan"
+    )
     group: Mapped[Optional["AccountGroup"]] = relationship(
         back_populates="accounts",
         primaryjoin="Account.group_id == AccountGroup.id",
@@ -301,3 +304,38 @@ class DailyIncome(Base):
     account: Mapped["Account"] = relationship(back_populates="incomes")
 
     __table_args__ = (Index("ix_daily_incomes_account_day", "account_id", "day"),)
+
+
+class BalanceCorrection(Base):
+    """余额对账记录：某天在平台上看到的真实余额。
+
+    记下来的目的有两个：
+    1. 把系统记的余额改成真实值（对账修正）；
+    2. 两条记录之间的余额落差，可以反推这个账号**真实**的每日扣费额。
+
+    每个手机号各自一份，对账历史互不影响。
+    """
+
+    __tablename__ = "balance_corrections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), index=True
+    )
+
+    # 对账时看到的真实余额
+    balance: Mapped[float] = mapped_column(Numeric(12, 2), default=0, comment="对账时的真实余额")
+    # 当时系统记的余额，留着对比
+    booked_balance: Mapped[float] = mapped_column(
+        Numeric(12, 2), default=0, comment="系统当时记的余额"
+    )
+    # 差额 = 真实余额 − 系统余额
+    diff: Mapped[float] = mapped_column(Numeric(12, 2), default=0, comment="差额")
+    # 对账日期 YYYY-MM-DD
+    day: Mapped[str] = mapped_column(String(10), index=True, comment="对账日期 YYYY-MM-DD")
+    note: Mapped[str] = mapped_column(Text, default="", comment="备注")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    account: Mapped["Account"] = relationship(back_populates="corrections")
+
+    __table_args__ = (Index("ix_balance_corrections_account_day", "account_id", "day"),)

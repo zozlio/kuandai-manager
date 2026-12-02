@@ -13,10 +13,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 # 必须在 import app.* 之前设好：配置是第一次读环境变量时才生效的
@@ -30,13 +31,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import database, services, vision  # noqa: E402
+from app import ai, database, services, vision  # noqa: E402
 from app import __version__ as APP_VERSION  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import (  # noqa: E402
     ABNORMAL_REASONS,
+    TX_ADJUST,
+    TX_RECHARGE,
     Account,
     AppSetting,
+    BalanceCorrection,
     DailyIncome,
     Reminder,
     Transaction,
@@ -46,6 +50,21 @@ from app.models import (  # noqa: E402
 
 def tearDownModule() -> None:
     shutil.rmtree(_TMP_DIR, ignore_errors=True)
+
+
+def _clean_db(db) -> None:
+    """把测试库清干净。
+
+    顺序有讲究：先删挂在账号下面的子表（对账、流水、提醒、收入），再删账号。
+    账号 id 用的是 SQLite 的行号，删掉再插入会复用同一个 id，
+    子表里残留的行就会「认领」到新账号头上，用例之间互相污染。
+    """
+    db.query(BalanceCorrection).delete()
+    db.query(Transaction).delete()
+    db.query(Reminder).delete()
+    db.query(DailyIncome).delete()
+    db.query(Account).delete()
+    db.commit()
 
 
 # ==========================================================================
@@ -359,9 +378,7 @@ class ServiceLayerTest(unittest.TestCase):
         database.init_engine()
         self.db = database._session_factory()
         # 清干净
-        self.db.query(DailyIncome).delete()
-        self.db.query(Account).delete()
-        self.db.commit()
+        _clean_db(self.db)
 
     def tearDown(self):
         self.db.close()
@@ -576,8 +593,7 @@ class HttpTest(unittest.TestCase):
         database.init_engine()
         self.db = database._session_factory()
         # 清干净，保证每个用例都从零开始（用户也要清，否则第二次注册会失败）
-        self.db.query(DailyIncome).delete()
-        self.db.query(Account).delete()
+        _clean_db(self.db)
         self.db.query(User).delete()
         self.db.query(AppSetting).filter(AppSetting.key.like("vision_%")).delete()
         self.db.commit()
@@ -1472,8 +1488,7 @@ class TestVersion(unittest.TestCase):
     def setUp(self):
         db = database._session_factory()
         try:
-            db.query(DailyIncome).delete()
-            db.query(Account).delete()
+            _clean_db(db)
             db.query(User).delete()
             db.commit()
         finally:
@@ -1503,6 +1518,554 @@ class TestVersion(unittest.TestCase):
             text = handle.read()
         self.assertIn(f"v{APP_VERSION}", text)
         self.assertIn("升级步骤", text)
+
+
+class TestBalanceCorrectionService(unittest.TestCase):
+    """余额对账：修正余额 + 反推真实每日扣费（服务层）。"""
+
+    def setUp(self):
+        database.init_engine()
+        self.db = database._session_factory()
+        _clean_db(self.db)
+
+    def tearDown(self):
+        self.db.close()
+
+    def _make_account(self, phone="13400001111", **kw):
+        account = Account(
+            phone=phone,
+            broadband_account=kw.pop("broadband_account", "93711111111"),
+            registration_code=kw.pop("registration_code", "REG001"),
+            registrant=kw.pop("registrant", "张三"),
+            monthly_fee=kw.pop("monthly_fee", Decimal("399")),
+            balance=kw.pop("balance", Decimal("500")),
+            total_recharged=kw.pop("total_recharged", Decimal("500")),
+            daily_cost=kw.pop("daily_cost", Decimal("0")),
+            status=kw.pop("status", "active"),
+            **kw,
+        )
+        self.db.add(account)
+        self.db.commit()
+        self.db.refresh(account)
+        return account
+
+    def _add_tx(self, account, kind, amount, day, note="测试流水"):
+        """补一笔指定日期的流水：created_at 决定它落在哪个对账窗口里。"""
+        tx = Transaction(
+            account_id=account.id,
+            kind=kind,
+            amount=services.money(amount),
+            period=day[:7],
+            note=note,
+            created_at=datetime.strptime(day, "%Y-%m-%d").replace(hour=12),
+        )
+        self.db.add(tx)
+        self.db.commit()
+        return tx
+
+    # -- 修正余额 ------------------------------------------------------
+
+    def test_correction_sets_balance_to_actual(self):
+        """对账之后，系统余额就是平台上看到的真实余额。"""
+        account = self._make_account(balance=Decimal("500"))
+        correction = services.record_balance_correction(
+            self.db, account, "310.99", "2026-05-23", "查过了"
+        )
+        self.db.refresh(account)
+        self.assertEqual(services.money(account.balance), Decimal("310.99"))
+        self.assertEqual(services.money(correction.balance), Decimal("310.99"))
+        self.assertEqual(services.money(correction.booked_balance), Decimal("500.00"))
+        self.assertEqual(services.money(correction.diff), Decimal("-189.01"))
+        self.assertEqual(correction.day, "2026-05-23")
+        self.assertEqual(correction.note, "查过了")
+
+    def test_correction_does_not_touch_total_recharged(self):
+        """修正余额只改余额，累计充值是你真金白银付过的钱，不能动。"""
+        account = self._make_account(balance=Decimal("500"), total_recharged=Decimal("820"))
+        account.month_deducted_amount = Decimal("120")
+        self.db.commit()
+        services.record_balance_correction(self.db, account, "310.99", "2026-05-23")
+        self.db.refresh(account)
+        self.assertEqual(services.money(account.total_recharged), Decimal("820.00"))
+        self.assertEqual(services.money(account.month_deducted_amount), Decimal("120.00"))
+
+    def test_correction_writes_adjust_transaction(self):
+        """对账要留一笔调整流水，账目可追溯。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.99", "2026-05-23", "查过了")
+        txs = (
+            self.db.query(Transaction)
+            .filter(Transaction.account_id == account.id, Transaction.kind == TX_ADJUST)
+            .all()
+        )
+        self.assertEqual(len(txs), 1)
+        self.assertEqual(services.money(txs[0].amount), Decimal("310.99"))
+        self.assertIn("2026-05-23", txs[0].note)
+
+    def test_correction_rejects_negative_balance(self):
+        account = self._make_account()
+        with self.assertRaises(ValueError):
+            services.record_balance_correction(self.db, account, "-1", "2026-05-23")
+
+    def test_correction_rejects_bad_day(self):
+        account = self._make_account()
+        with self.assertRaises(ValueError):
+            services.record_balance_correction(self.db, account, "100", "2026年5月23日")
+
+    def test_correction_defaults_to_today(self):
+        """不填日期就按今天记。"""
+        account = self._make_account()
+        correction = services.record_balance_correction(self.db, account, "100")
+        self.assertEqual(correction.day, date.today().strftime("%Y-%m-%d"))
+
+    def test_correction_refreshes_reminders(self):
+        """余额被修正之后，提醒要跟着重算。"""
+        account = self._make_account(monthly_fee=Decimal("399"), balance=Decimal("500"))
+        services.record_balance_correction(self.db, account, "1.00", "2026-05-23")
+        self.db.refresh(account)
+        reminders = (
+            self.db.query(Reminder).filter(Reminder.account_id == account.id).all()
+        )
+        self.assertTrue(reminders, "余额修正到 1 元后应该挂提醒")
+
+    def test_correction_list_is_newest_first(self):
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "300", "2026-05-01")
+        services.record_balance_correction(self.db, account, "250", "2026-05-10")
+        rows = services.list_corrections(self.db, account)
+        self.assertEqual([r.day for r in rows], ["2026-05-10", "2026-05-01"])
+
+    # -- 推算真实日扣费 ------------------------------------------------
+
+    def test_suggest_needs_two_corrections(self):
+        """只有一次对账推不出来：至少要两个点才知道每天掉多少。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.99", "2026-05-23")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        self.assertFalse(suggestion["ok"])
+        self.assertIsNone(suggestion["candidate"])
+        self.assertIn("至少需要两次", suggestion["reason"])
+
+    def test_suggest_computes_daily_from_balance_drop(self):
+        """10 天掉了 45 块 → 每天 4.5 块。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.00", "2026-05-01")
+        services.record_balance_correction(self.db, account, "265.00", "2026-05-11")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        self.assertTrue(suggestion["ok"])
+        self.assertEqual(suggestion["candidate"], Decimal("4.50"))
+        interval = suggestion["intervals"][0]
+        self.assertEqual(interval["days"], 10)
+        self.assertEqual(interval["drop"], Decimal("45.00"))
+        self.assertFalse(interval["anomaly"])
+
+    def test_suggest_adds_back_recharge_in_window(self):
+        """期间充过钱，余额涨的那部分得加回来，否则日扣费会被算低。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.00", "2026-05-01")
+        self._add_tx(account, TX_RECHARGE, "100", "2026-05-05")
+        services.record_balance_correction(self.db, account, "165.00", "2026-05-11")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        # 掉了 145，加回充值 100 → 245 / 10 天 = 24.50
+        self.assertEqual(suggestion["candidate"], Decimal("24.50"))
+        self.assertEqual(suggestion["intervals"][0]["recharged"], Decimal("100.00"))
+
+    def test_suggest_excludes_opening_gift(self):
+        """开号送的 500 落在第一次对账当天，按 (前次, 本次] 的窗口不该被算进去。"""
+        account = self._make_account(balance=Decimal("500"), total_recharged=Decimal("500"))
+        self._add_tx(account, TX_RECHARGE, "500", "2026-05-01", "开号赠送")
+        services.record_balance_correction(self.db, account, "500.00", "2026-05-01")
+        services.record_balance_correction(self.db, account, "455.00", "2026-05-11")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        self.assertEqual(suggestion["intervals"][0]["recharged"], Decimal("0.00"))
+        self.assertEqual(suggestion["candidate"], Decimal("4.50"))
+
+    def test_suggest_flags_anomaly_when_balance_rises(self):
+        """余额不降反升，多半是有没记进系统的充值，要标出来。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.00", "2026-05-01")
+        services.record_balance_correction(self.db, account, "400.00", "2026-05-11")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        self.assertTrue(suggestion["intervals"][0]["anomaly"])
+        self.assertLess(suggestion["candidate"], 0)
+
+    def test_suggest_ignores_same_day_corrections(self):
+        """同一天的两笔对账推不出日扣费。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.00", "2026-05-01")
+        services.record_balance_correction(self.db, account, "300.00", "2026-05-01")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        self.assertFalse(suggestion["ok"])
+
+    def test_suggest_uses_latest_interval(self):
+        """有多段区间时，用最近这一段算候选值。"""
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.00", "2026-05-01")
+        services.record_balance_correction(self.db, account, "265.00", "2026-05-11")
+        services.record_balance_correction(self.db, account, "240.00", "2026-05-16")
+        suggestion = services.suggest_daily_cost(self.db, account)
+        # 最后一段：265 → 240，5 天掉 25 → 5.00
+        self.assertEqual(suggestion["candidate"], Decimal("5.00"))
+
+    def test_each_account_has_own_daily_rate(self):
+        """每个手机号的扣费规则独立，互不影响。"""
+        a = self._make_account(phone="13400001111")
+        b = self._make_account(phone="13400002222")
+        for account, balance in ((a, "310.00"), (b, "200.00")):
+            services.record_balance_correction(self.db, account, balance, "2026-05-01")
+        services.record_balance_correction(self.db, a, "265.00", "2026-05-11")
+        services.record_balance_correction(self.db, b, "180.00", "2026-05-11")
+        self.assertEqual(
+            services.suggest_daily_cost(self.db, a)["candidate"], Decimal("4.50")
+        )
+        self.assertEqual(
+            services.suggest_daily_cost(self.db, b)["candidate"], Decimal("2.00")
+        )
+
+    # -- 固定每日扣费 --------------------------------------------------
+
+    def test_apply_daily_cost_fixes_month_length_drift(self):
+        """固定之后，30 天月和 31 天月扣一样多，不会再漂。"""
+        account = self._make_account(monthly_fee=Decimal("300"))
+        services.apply_daily_cost(self.db, account, "4.50")
+        self.db.refresh(account)
+        self.assertEqual(
+            services.daily_amount(account, date(2026, 11, 8)), Decimal("4.50")
+        )  # 30 天的月
+        self.assertEqual(
+            services.daily_amount(account, date(2026, 12, 8)), Decimal("4.50")
+        )  # 31 天的月
+
+    def test_apply_daily_cost_zero_cancels_fix(self):
+        """传 0 = 取消固定，回到按月费分摊。"""
+        account = self._make_account(monthly_fee=Decimal("300"))
+        services.apply_daily_cost(self.db, account, "4.50")
+        services.apply_daily_cost(self.db, account, "0")
+        self.db.refresh(account)
+        self.assertEqual(services.money(account.daily_cost), Decimal("0.00"))
+        self.assertEqual(
+            services.daily_amount(account, date(2026, 11, 8)), Decimal("10.00")
+        )
+
+    def test_apply_daily_cost_rejects_negative(self):
+        account = self._make_account()
+        with self.assertRaises(ValueError):
+            services.apply_daily_cost(self.db, account, "-1")
+
+    def test_apply_daily_cost_refreshes_reminder_text(self):
+        """日扣费一改，提醒文案里的「每日扣 X 元」要跟着变，不能留着旧数。"""
+        account = self._make_account(monthly_fee=Decimal("300"), balance=Decimal("100"))
+        services.refresh_account_reminders(self.db, account)
+        self.db.commit()
+        reminder = (
+            self.db.query(Reminder)
+            .filter(Reminder.account_id == account.id, Reminder.status == "pending")
+            .first()
+        )
+        self.assertIsNotNone(reminder, "余额撑不满本月，应该挂提醒")
+        self.assertIn("每日扣", reminder.message)
+        self.assertNotIn("4.50", reminder.message)
+
+        services.apply_daily_cost(self.db, account, "4.50")
+        self.db.refresh(reminder)
+        self.assertIn("每日扣 4.50 元", reminder.message)
+
+
+class TestDailyRateApi(unittest.TestCase):
+    """走真实路由：对账修正 + 日扣费推算。"""
+
+    def setUp(self):
+        database.init_engine()
+        self.db = database._session_factory()
+        _clean_db(self.db)
+        self.db.query(User).delete()
+        self.db.commit()
+        self.db.close()
+
+        self.client = TestClient(app)
+        self.client.post("/register", data={"username": "tester", "password": "test1234"})
+        self.account_id = self._new_account()
+
+    def tearDown(self):
+        self.client.close()
+
+    def _new_account(self, phone="13400001111"):
+        resp = self.client.post(
+            "/accounts/new",
+            data={
+                "phone": phone,
+                "broadband_account": "93711111111",
+                "registration_code": "REG001",
+                "registrant": "张三",
+                "monthly_fee": "399",
+                "balance": "500",
+                "total_recharged": "500",
+            },
+            follow_redirects=False,
+        )
+        self.assertIn(resp.status_code, (200, 303))
+        db = database._session_factory()
+        try:
+            account = db.query(Account).filter(Account.phone == phone).first()
+            self.assertIsNotNone(account, "账号没建出来")
+            return account.id
+        finally:
+            db.close()
+
+    def _correct(self, balance, day, note=""):
+        return self.client.post(
+            f"/api/accounts/{self.account_id}/balance-correction",
+            data={"balance": balance, "day": day, "note": note},
+        )
+
+    # -- 修正余额 ------------------------------------------------------
+
+    def test_api_correction_updates_balance(self):
+        resp = self._correct("310.99", "2026-05-23", "查过了")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertAlmostEqual(data["balance"], 310.99, places=2)
+        self.assertAlmostEqual(data["diff"], -189.01, places=2)
+        self.assertEqual(data["day"], "2026-05-23")
+        self.assertEqual(data["corrections"], 1)
+
+    def test_api_correction_keeps_total_recharged(self):
+        self._correct("310.99", "2026-05-23")
+        db = database._session_factory()
+        try:
+            account = db.get(Account, self.account_id)
+            self.assertEqual(services.money(account.total_recharged), Decimal("500.00"))
+        finally:
+            db.close()
+
+    def test_api_correction_rejects_negative(self):
+        resp = self._correct("-5", "2026-05-23")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("负数", resp.json()["error"])
+
+    def test_api_correction_rejects_bad_day(self):
+        resp = self._correct("310.99", "05/23/2026")
+        self.assertEqual(resp.status_code, 400)
+
+    # -- 推算日扣费 ----------------------------------------------------
+
+    def test_api_daily_rate_needs_two_corrections(self):
+        self._correct("310.99", "2026-05-23")
+        resp = self.client.get(f"/api/accounts/{self.account_id}/daily-rate")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertFalse(data["ok"])
+        self.assertIsNone(data["daily"])
+
+    def test_api_daily_rate_returns_candidate(self):
+        self._correct("310.00", "2026-05-01")
+        self._correct("265.00", "2026-05-11")
+        resp = self.client.get(f"/api/accounts/{self.account_id}/daily-rate")
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertAlmostEqual(data["daily"], 4.50, places=2)
+        self.assertEqual(len(data["intervals"]), 1)
+        self.assertEqual(data["intervals"][0]["days"], 10)
+
+    def test_api_daily_rate_review_falls_back_to_formula(self):
+        """AI 没配的时候，AI 复核不能把主流程带崩，数字还是算法的数字。"""
+        if os.environ.get("AI_API_KEY", "").strip():
+            self.skipTest("环境里配了 AI 接口，不跑不联网的降级用例")
+        self._correct("310.00", "2026-05-01")
+        self._correct("265.00", "2026-05-11")
+        resp = self.client.get(f"/api/accounts/{self.account_id}/daily-rate?review=1")
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertAlmostEqual(data["daily"], 4.50, places=2)
+        self.assertEqual(data["source"], "formula")
+        self.assertFalse(data["ai_configured"])
+
+    def test_api_daily_cost_sets_fixed_value(self):
+        resp = self.client.post(
+            f"/api/accounts/{self.account_id}/daily-cost", data={"daily_cost": "4.50"}
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertAlmostEqual(data["daily_cost"], 4.50, places=2)
+        self.assertAlmostEqual(data["current_daily"], 4.50, places=2)
+
+    def test_api_daily_cost_rejects_negative(self):
+        resp = self.client.post(
+            f"/api/accounts/{self.account_id}/daily-cost", data={"daily_cost": "-1"}
+        )
+        self.assertEqual(resp.status_code, 400)
+
+    # -- 页面 ----------------------------------------------------------
+
+    def test_account_detail_shows_correction_panel(self):
+        self._correct("310.00", "2026-05-01")
+        resp = self.client.get(f"/accounts/{self.account_id}")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("余额对账", resp.text)
+        self.assertIn("2026-05-01", resp.text)
+
+    def test_index_marks_corrected_account(self):
+        """列表页要给对账过的账号做标记。"""
+        self._correct("310.00", "2026-05-01")
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("对账 2026-05-01", resp.text)
+
+    def test_corrections_csv_route_exists(self):
+        """导出页挂的链接必须真的有路由，不能点了 404。"""
+        self._correct("310.00", "2026-05-01")
+        resp = self.client.get("/export/corrections.csv")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("2026-05-01", resp.text)
+
+    def test_export_page_links_to_corrections(self):
+        """数据导出页要有「余额对账导出」这一项。"""
+        resp = self.client.get("/export")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("/export/corrections.csv", resp.text)
+
+
+class TestBalanceCorrectionExport(unittest.TestCase):
+    """对账记录要能导出、能备份、能还原。"""
+
+    def setUp(self):
+        database.init_engine()
+        self.db = database._session_factory()
+        _clean_db(self.db)
+
+    def tearDown(self):
+        self.db.close()
+
+    def _make_account(self):
+        account = Account(
+            phone="13400001111",
+            broadband_account="93711111111",
+            registration_code="REG001",
+            registrant="张三",
+            monthly_fee=Decimal("399"),
+            balance=Decimal("310.99"),
+            total_recharged=Decimal("500"),
+        )
+        self.db.add(account)
+        self.db.commit()
+        self.db.refresh(account)
+        return account
+
+    def test_corrections_csv_export(self):
+        from app import exporting
+
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.99", "2026-05-23", "查过了")
+        text = exporting.corrections_csv(self.db)
+        self.assertIn("对账日期", text)
+        self.assertIn("2026-05-23", text)
+        self.assertIn("13400001111", text)
+        self.assertIn("查过了", text)
+
+    def test_backup_contains_balance_corrections(self):
+        from app import exporting
+
+        account = self._make_account()
+        services.record_balance_correction(self.db, account, "310.99", "2026-05-23")
+        data = json.loads(exporting.backup_json(self.db))
+        self.assertIn("balance_corrections", data["tables"])
+        self.assertEqual(len(data["tables"]["balance_corrections"]), 1)
+
+    def test_restore_script_knows_new_table(self):
+        """还原脚本也要认这张新表，否则备份还原会漏数据。"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "scripts", "restore_backup.py")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("balance_corrections", text)
+        self.assertIn("BalanceCorrection", text)
+
+
+class TestRenderedInlineJs(unittest.TestCase):
+    """页面里内联的 on*= 事件处理器必须语法正确。
+
+    教训：`onclick="f({{ id }}, '{{ phone }})"` 少写一个右引号，
+    页面照样返回 200，但整段 HTML 属性解析就歪了，JS 直接语法错误，
+    页面上所有按钮都不响应 —— 只验 status_code 的路由测试完全抓不到。
+    """
+
+    PAGES = ("/", "/?tab=abnormal", "/rooms", "/reminders", "/export", "/accounts/new")
+
+    def setUp(self):
+        database.init_engine()
+        self.db = database._session_factory()
+        _clean_db(self.db)
+        self.db.query(User).delete()
+        self.db.commit()
+        self.db.close()
+        self.client = TestClient(app)
+        self.client.post("/register", data={"username": "tester", "password": "test1234"})
+        self.account_id = self._new_account()
+
+    def tearDown(self):
+        self.client.close()
+
+    def _new_account(self):
+        self.client.post(
+            "/accounts/new",
+            data={
+                "phone": "13400001111",
+                "broadband_account": "93711111111",
+                "registration_code": "REG001",
+                "registrant": "张三",
+                "monthly_fee": "399",
+                "balance": "500",
+                "total_recharged": "500",
+            },
+            follow_redirects=False,
+        )
+        db = database._session_factory()
+        try:
+            account = db.query(Account).filter(Account.phone == "13400001111").first()
+            self.assertIsNotNone(account, "账号没建出来")
+            return account.id
+        finally:
+            db.close()
+
+    def _handlers(self, html: str) -> list[str]:
+        return re.findall(r'on(?:click|change|input|submit)\s*=\s*"([^"]*)"', html)
+
+    def _assert_handlers_ok(self, html: str) -> list[str]:
+        handlers = self._handlers(html)
+        for handler in handlers:
+            self.assertNotIn("{{", handler, f"Jinja 没渲染干净：{handler}")
+            self.assertEqual(
+                handler.count("'") % 2,
+                0,
+                f"内联事件处理器的引号不成对，JS 会整个语法错误：{handler}",
+            )
+        return handlers
+
+    def test_pages_have_valid_inline_handlers(self):
+        for path in self.PAGES:
+            with self.subTest(path=path):
+                resp = self.client.get(path)
+                self.assertEqual(resp.status_code, 200)
+                self._assert_handlers_ok(resp.text)
+
+    def test_account_detail_handlers_are_valid(self):
+        resp = self.client.get(f"/accounts/{self.account_id}")
+        self.assertEqual(resp.status_code, 200)
+        handlers = self._assert_handlers_ok(resp.text)
+        self.assertTrue(
+            any("suggestDailyCost(" in h for h in handlers), "详情页少了「推算日扣费」入口"
+        )
+        self.assertTrue(
+            any("correctBalance(" in h for h in handlers), "详情页少了「修正余额」入口"
+        )
+
+    def test_index_handlers_include_correction_entry(self):
+        resp = self.client.get("/")
+        handlers = self._assert_handlers_ok(resp.text)
+        self.assertTrue(
+            any("correctBalance(" in h for h in handlers), "列表页少了「修正余额」入口"
+        )
 
 
 if __name__ == "__main__":

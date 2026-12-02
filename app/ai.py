@@ -234,3 +234,120 @@ def test_connection(config: dict) -> str:
         temperature=0.0,
     )
     return reply or "（接口返回了空内容）"
+
+
+# --------------------------------------------------------------------------
+# 余额对账：AI 复核真实每日扣费
+# --------------------------------------------------------------------------
+
+def _extract_json(text: str) -> dict:
+    """从模型回复里抠出 JSON 对象。抠不出来就返回空 dict。"""
+    text = (text or "").strip()
+    if not text:
+        return {}
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    if fenced:
+        text = fenced.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def review_daily_rate(account: Account, suggestion: dict, config: dict) -> dict:
+    """让 AI 复核「这个账号真实每天扣多少钱」。
+
+    算术由 services.correction_intervals 算好了，这里只请 AI 做两件事：
+    1) 判断哪个候选值可信（多段区间是否一致、有没有没记进系统的充值）；
+    2) 用一句中文说清楚依据。
+
+    AI 没配置或调用失败时，返回算法结果本身，不影响主流程。
+    """
+    intervals = suggestion.get("intervals") or []
+    candidate = suggestion.get("candidate")
+    fallback_note = ""
+    if intervals:
+        last = intervals[-1]
+        fallback_note = (
+            f"按 {last['from_day']} → {last['to_day']} 两笔对账算："
+            f"余额 {last['balance_from']} → {last['balance_to']}，"
+            f"期间系统记的充值 {last['recharged']}，"
+            f"共 {last['days']} 天，得出 {candidate} 元/天。"
+        )
+    else:
+        fallback_note = "还没有足够的对账记录，推算不了。"
+
+    result = {
+        "daily": candidate,
+        "note": fallback_note,
+        "anomaly": any(item.get("anomaly") for item in intervals),
+        "source": "formula",
+    }
+    if not ai_configured(config) or not intervals or candidate is None:
+        return result
+
+    lines = []
+    for item in intervals:
+        lines.append(
+            f"- {item['from_day']} 余额 {item['balance_from']} → "
+            f"{item['to_day']} 余额 {item['balance_to']}；"
+            f"期间系统记的充值 {item['recharged']} 元、扣费 {item['charged']} 元；"
+            f"跨度 {item['days']} 天；算出的日扣费 {item['implied_daily']} 元/天"
+        )
+
+    system = (
+        "你是宽带台账的对账助手。系统已经用余额落差算出了候选的每日扣费额，"
+        "你的任务是复核这个数字，不重新做算术。"
+        "规则：1) 只能依据给出的记录判断，不要编造数字；"
+        "2) 如果多段区间指向同一个值，就采纳它；"
+        "3) 如果出现负数或各段差异很大，说明可能有没记进系统的充值或退款，"
+        "把 anomaly 标成 true，并在说明里指出；"
+        "4) 说明用一句到两句中文，讲清楚依据；"
+        "5) 严格输出 JSON：{\"daily\": 数字, \"note\": \"说明\", \"anomaly\": true或false}，"
+        "daily 是你建议的每日扣费金额（元），保留两位小数，不要输出别的内容。"
+    )
+    user = (
+        f"手机号：{account.phone}\n"
+        f"节点平台：{account.platform or '无'}\n"
+        f"套餐原价：{money(account.monthly_fee)} 元"
+        f"{'（已开七折）' if account.discount_enabled else ''}\n"
+        f"当前固定的每日扣费：{money(account.daily_cost)} 元"
+        f"{'（0 表示没固定，仍按月费分摊）' if not account.daily_cost else ''}\n"
+        f"系统按公式算的每日扣费：{suggestion.get('formula_daily')} 元\n\n"
+        f"对账区间：\n" + "\n".join(lines) + "\n\n"
+        f"算法给出的候选值：{candidate} 元/天"
+    )
+
+    try:
+        reply = chat(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            config,
+            temperature=0.0,
+        )
+    except Exception as exc:  # noqa: BLE001  AI 挂了不影响主流程，退回算法结果
+        result["note"] = f"{fallback_note}（AI 复核没成功：{exc}）"
+        return result
+
+    data = _extract_json(reply)
+    if not data:
+        result["note"] = fallback_note
+        return result
+
+    daily = data.get("daily")
+    try:
+        daily = money(daily)
+    except Exception:  # noqa: BLE001
+        daily = candidate
+    if daily is None or daily < 0:
+        daily = candidate
+
+    result["daily"] = daily
+    result["note"] = str(data.get("note") or fallback_note).strip()
+    result["anomaly"] = bool(data.get("anomaly", result["anomaly"]))
+    result["source"] = "ai"
+    return result

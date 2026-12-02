@@ -7,12 +7,6 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div class="orb-container">
-  <div class="orb orb-1"></div>
-  <div class="orb orb-2"></div>
-</div>
-<div id="kdVeil" class="kd-veil"></div>
-
 <div class="shell">
 
   <aside class="sidebar">
@@ -398,6 +392,143 @@
     location.reload();
   };
 
+  /** 余额对账：把系统余额改成平台上的真实余额，并留下一条对账记录 */
+  window.correctBalance = async function (id, phone, currentBalance) {
+    const now = new Date();
+    const ymd = now.getFullYear() + '-'
+      + String(now.getMonth() + 1).padStart(2, '0') + '-'
+      + String(now.getDate()).padStart(2, '0');
+
+    const result = await showModal({
+      title: '修正余额：' + phone,
+      okText: '提交对账',
+      body: `
+        <p class="modal-text">填平台上看到的<b>真实余额</b>，系统记的余额会改成它，并留下一条对账记录。
+          <br><span class="muted small">累计充值不会动 —— 那个只记你实际付过的钱。</span></p>
+        <div class="modal-field">
+          <label>真实余额（元）</label>
+          <input id="corrBalance" type="number" step="0.01" min="0" inputmode="decimal"
+                 value="${Number(currentBalance) || 0}">
+        </div>
+        <div class="modal-field">
+          <label>对账日期</label>
+          <input id="corrDay" type="date" value="${ymd}">
+          <small class="field-hint">填这笔余额对应的那天。两次对账的日期要隔开，才推得出每天扣多少。</small>
+        </div>
+        <div class="modal-field">
+          <label>备注（可留空）</label>
+          <input id="corrNote" type="text" placeholder="例如：平台后台截图上的余额">
+        </div>`,
+      onOk: () => {
+        const bal = parseFloat(document.getElementById('corrBalance').value);
+        if (isNaN(bal) || bal < 0) { showFieldError('请输入大于等于 0 的余额'); return false; }
+        return {
+          balance: bal,
+          day: document.getElementById('corrDay').value || ymd,
+          note: document.getElementById('corrNote').value || '',
+        };
+      },
+    });
+    if (!result) return;
+
+    const fd = new FormData();
+    fd.append('balance', String(result.balance));
+    fd.append('day', result.day);
+    fd.append('note', result.note);
+    const res = await fetch('/api/accounts/' + id + '/balance-correction', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok || data.error) { alert(data.error || '对账失败'); return; }
+    location.reload();
+  };
+
+  /** 推算真实每日扣费：算法先算差额，AI 再复核解释 */
+  window.suggestDailyCost = async function (id, phone) {
+    const load = async (review) => {
+      const r = await fetch('/api/accounts/' + id + '/daily-rate' + (review ? '?review=1' : ''));
+      return await r.json();
+    };
+    let current = await load(false);
+
+    const bodyHtml = (s) => {
+      if (!s.ok) {
+        return '<p class="modal-text">' + (s.reason || '现在还推不出来') + '</p>'
+          + '<p class="muted small">在账号详情页做<b>两次</b>余额对账（不同日期、填平台上的真实余额）之后，'
+          + '这里就能反推这个账号真实每天扣多少了。</p>';
+      }
+      let html = '<div class="modal-preview">'
+        + '<div><span>推算出的每日扣费</span><strong class="hl">¥' + Number(s.daily).toFixed(2) + '</strong></div>'
+        + '<div><span>按公式现在算的</span><strong>¥' + Number(s.formula_daily).toFixed(2) + '</strong></div>'
+        + '</div>';
+      html += '<p class="modal-text" style="margin-top:12px">' + (s.note || '') + '</p>';
+      if (s.intervals && s.intervals.length) {
+        html += '<div class="modal-field"><label>对账区间</label>';
+        s.intervals.forEach((it) => {
+          html += '<div class="muted small">' + it.from_day + ' → ' + it.to_day + '（' + it.days + ' 天）：'
+            + '余额 ' + Number(it.balance_from).toFixed(2) + ' → ' + Number(it.balance_to).toFixed(2)
+            + '，期间系统记的充值 ' + Number(it.recharged).toFixed(2)
+            + '，算出 ' + Number(it.implied_daily).toFixed(2) + ' 元/天</div>';
+        });
+        html += '</div>';
+      }
+      if (s.anomaly) {
+        html += '<p class="modal-text modal-warn">有区间算出负数，多半是有没记进系统的充值，建议人工核对后再采纳。</p>';
+      }
+      html += '<div class="modal-field"><label>固定为每日扣费（元）</label>'
+        + '<input id="dailyCostPick" type="number" step="0.01" min="0" value="' + Number(s.daily).toFixed(2) + '">'
+        + '<small class="field-hint">固定之后这个账号就不再按「月费 ÷ 当月天数」算，月份天数变化也不会再漂。填 0 取消固定。</small>'
+        + '</div>';
+      html += '<button type="button" class="btn ghost" id="aiReviewBtn">让 AI 复核一下</button>';
+      return html;
+    };
+
+    const bindReview = () => {
+      const btn = document.getElementById('aiReviewBtn');
+      if (!btn) return;
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = 'AI 复核中…（可能要几十秒）';
+        try {
+          const s = await load(true);
+          current = s;
+          document.getElementById('modalBody').innerHTML = bodyHtml(s);
+          bindReview();
+        } catch (e) {
+          btn.disabled = false;
+          btn.textContent = '让 AI 复核一下';
+        }
+      });
+    };
+
+    const result = await showModal({
+      title: '推算每日扣费：' + phone,
+      okText: '保存',
+      body: bodyHtml(current),
+      onMount: () => {
+        bindReview();
+        // 推不出来的时候没有东西可存，把「保存」藏掉，别让人干点确认
+        if (!current.ok) {
+          const ok = document.getElementById('modalOk');
+          if (ok) ok.hidden = true;
+        }
+      },
+      onOk: () => {
+        if (!current || !current.ok) return false;
+        const el = document.getElementById('dailyCostPick');
+        const v = parseFloat(el ? el.value : '');
+        if (isNaN(v) || v < 0) { showFieldError('请输入大于等于 0 的金额'); return false; }
+        return v;
+      },
+    });
+    if (result === null || result === false) return;
+
+    const fd = new FormData();
+    fd.append('daily_cost', String(result));
+    const res = await fetch('/api/accounts/' + id + '/daily-cost', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok || data.error) { alert(data.error || '保存失败'); return; }
+    location.reload();
+  };
+
   /** 表单提交前的确认窗口 */
   document.querySelectorAll('form[data-confirm]').forEach((form) => {
     form.addEventListener('submit', async (e) => {
@@ -416,20 +547,66 @@
   });
 })();
 
-  window.showVeil = function() {
-    const v = document.getElementById('kdVeil');
-    if(!v) return;
-    v.classList.add('active');
-    setTimeout(() => v.classList.remove('active'), 300);
-  };
-  window.addEventListener('DOMContentLoaded', () => {
-    const links = document.querySelectorAll('.nav a, .btn');
-    links.forEach(l => l.addEventListener('click', (e) => {
-      if(l.getAttribute('href') && !l.getAttribute('target') && !e.ctrlKey && !e.metaKey) {
-        showVeil();
+  /* 「⋯」行操作菜单：全站共享（首页 / 机房页 / 以后任何带 .row-actions 的表格）。
+     菜单打开时挂到 <body> 下、按视口 fixed 定位：不受 .table-scroll 滚动容器裁剪，
+     也不被任何祖先的 transform / 层叠上下文困住；窗口滚动、容器滚动、缩放都跟着重定位。 */
+  (function () {
+    let open = null;  // { td, btn, menu }
+
+    const close = () => {
+      if (!open) return;
+      open.menu.classList.remove('open');
+      open.menu.style.left = open.menu.style.top = open.menu.style.transformOrigin = '';
+      open.td.appendChild(open.menu);   // 物归原位，下次打开直接复用
+      open.btn.setAttribute('aria-expanded', 'false');
+      open = null;
+    };
+
+    const place = () => {
+      if (!open) return;
+      const br = open.btn.getBoundingClientRect();
+      // 菜单尺寸用 offset* 量：getBoundingClientRect 会带上 menu-pop 动画首帧的
+      // scale(.92)，刚打开时把宽度量小 8%，导致菜单整体右偏 ~11px（滚动重定位后
+      // 动画已结束才量得真值，于是出现「初开位置 ≠ 重定位位置」的不一致）。
+      const mw = open.menu.offsetWidth, mh = open.menu.offsetHeight;
+      const gap = 4, pad = 8;
+      let top = br.bottom + gap, fromTop = true;
+      if (top + mh > window.innerHeight - pad) {   // 下方放不下：向上翻
+        top = br.top - mh - gap;
+        fromTop = false;
       }
-    }));
-  });
+      top = Math.max(pad, top);
+      const left = Math.max(pad, Math.min(br.right - mw, window.innerWidth - mw - pad));
+      open.menu.style.left = left + 'px';
+      open.menu.style.top = top + 'px';
+      open.menu.style.transformOrigin = (fromTop ? 'top' : 'bottom') + ' right';
+    };
+
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest ? e.target.closest('.ra-btn') : null;
+      if (btn) {
+        const td = btn.closest('.row-actions');
+        if (!td || !td.querySelector('.ra-menu')) return;
+        if (open && open.btn === btn) { close(); return; }
+        close();
+        open = { td: td, btn: btn, menu: td.querySelector('.ra-menu') };
+        document.body.appendChild(open.menu);
+        open.menu.classList.add('open');
+        btn.setAttribute('aria-expanded', 'true');
+        place();
+        return;
+      }
+      if (!open) return;
+      if (e.target.closest && e.target.closest('.ra-menu')) {
+        if (e.target.closest('a, button')) close();   // 点了菜单项：动作照常执行，菜单先收
+        return;
+      }
+      close();   // 点到外面：收起
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);   // capture：表格容器里滚动也重定位
+  })();
 
 </script>
 </body>

@@ -42,6 +42,7 @@ from .models import (
     TX_LABELS,
     TX_RECHARGE,
     Account,
+    BalanceCorrection,
     DailyIncome,
     Reminder,
     Transaction,
@@ -183,6 +184,19 @@ def index(
         db, services.fix_text(keyword.strip()), status, category
     )
     incomes = services.today_account_incomes(db, accounts)
+    # 对账情况：最后一次对账的时间和次数（一次查完，避免每个账号再查一次）
+    last_correction: dict[int, str] = {}
+    correction_count: dict[int, int] = {}
+    if accounts:
+        ids = [a.id for a in accounts]
+        for row in (
+            db.query(BalanceCorrection)
+            .filter(BalanceCorrection.account_id.in_(ids))
+            .order_by(BalanceCorrection.day.desc(), BalanceCorrection.id.desc())
+            .all()
+        ):
+            correction_count[row.account_id] = correction_count.get(row.account_id, 0) + 1
+            last_correction.setdefault(row.account_id, row.day)
     rows = []
     for account in accounts:
         rows.append(
@@ -190,6 +204,8 @@ def index(
                 "account": account,
                 "flags": services.account_flags(account),
                 "income": incomes.get(account.id, Decimal("0.00")),
+                "last_correction": last_correction.get(account.id, ""),
+                "correction_count": correction_count.get(account.id, 0),
             }
         )
 
@@ -504,6 +520,8 @@ def account_detail(
         .limit(30)
         .all()
     )
+    corrections = services.list_corrections(db, account)
+    suggestion = services.suggest_daily_cost(db, account)
     return templates.TemplateResponse(
         request,
         "account_detail.html",
@@ -515,6 +533,8 @@ def account_detail(
             transactions=transactions,
             reminders=reminders,
             incomes=incomes,
+            corrections=corrections,
+            suggestion=suggestion,
             today=today,
             income_total=services.account_income_on(db, account, today),
             stats=services.list_stats(db),
@@ -1174,6 +1194,13 @@ def export_page(request: Request, db: Session = Depends(get_db)):
             "unit": "条流水",
         },
         {
+            "name": "余额对账导出",
+            "desc": "每次对账记下的真实余额、系统当时的余额和差额",
+            "url": f"/export/corrections.csv?d={stamp}",
+            "size": db.query(BalanceCorrection).count(),
+            "unit": "条对账",
+        },
+        {
             "name": "全量备份（JSON）",
             "desc": "整个数据库的完整快照，可用恢复脚本一键还原。含密码哈希，请当敏感文件保管",
             "url": f"/export/backup.json?d={stamp}",
@@ -1221,6 +1248,14 @@ def export_transactions_csv(db: Session = Depends(get_db)):
     stamp = date.today().strftime("%Y%m%d")
     return _download(
         exporting.transactions_csv(db), f"收支流水导出_{stamp}.csv", "text/csv; charset=utf-8"
+    )
+
+
+@app.get("/export/corrections.csv")
+def export_corrections_csv(db: Session = Depends(get_db)):
+    stamp = date.today().strftime("%Y%m%d")
+    return _download(
+        exporting.corrections_csv(db), f"余额对账导出_{stamp}.csv", "text/csv; charset=utf-8"
     )
 
 
@@ -1276,6 +1311,97 @@ async def api_recharge(
     )
 
 
+@app.post("/api/accounts/{account_id}/balance-correction")
+async def api_balance_correction(
+    request: Request,
+    account_id: int,
+    balance: str = Form(...),
+    day: str = Form(""),
+    note: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    """余额对账：把系统余额改成平台上的真实余额，并留下一条对账记录。
+
+    只改余额，累计充值不动。返回修正后的余额和当前的对账推算状态。
+    """
+    account = get_account_or_404(db, account_id)
+    try:
+        correction = services.record_balance_correction(
+            db,
+            account,
+            balance,
+            day,
+            services.fix_text(note.strip()),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    logger.info("账号 %s 对账修正余额 %s（差 %s）", account.phone, correction.balance, correction.diff)
+    suggestion = services.suggest_daily_cost(db, account)
+    return JSONResponse(
+        {
+            "ok": True,
+            "balance": services.to_float(account.balance),
+            "total_recharged": services.to_float(account.total_recharged),
+            "diff": services.to_float(correction.diff),
+            "day": correction.day,
+            "corrections": len(services.list_corrections(db, account)),
+            "suggestion": _suggestion_payload(suggestion),
+        }
+    )
+
+
+@app.get("/api/accounts/{account_id}/daily-rate")
+async def api_daily_rate(
+    account_id: int,
+    review: int = 0,
+    db: Session = Depends(get_db),
+):
+    """反推这个账号真实的每日扣费。
+
+    review=1 时再让 AI 复核一遍（AI 没配置就只回算法结果）。
+    """
+    account = get_account_or_404(db, account_id)
+    suggestion = services.suggest_daily_cost(db, account)
+    payload = _suggestion_payload(suggestion)
+
+    if review and suggestion.get("ok"):
+        config = services.get_ai_config(db)
+        review_result = ai.review_daily_rate(account, suggestion, config)
+        payload["daily"] = services.to_float(review_result["daily"])
+        payload["note"] = review_result["note"]
+        payload["anomaly"] = review_result["anomaly"]
+        payload["source"] = review_result["source"]
+        payload["ai_configured"] = ai.ai_configured(config)
+    return JSONResponse(payload)
+
+
+@app.post("/api/accounts/{account_id}/daily-cost")
+async def api_daily_cost(
+    request: Request,
+    account_id: int,
+    daily_cost: str = Form(...),
+    db: Session = Depends(get_db),
+):
+    """固定 / 取消这个账号的每日扣费。
+
+    固定之后不再按「月费 ÷ 当月天数」算，月份天数变化也不会再漂。
+    """
+    account = get_account_or_404(db, account_id)
+    try:
+        value = services.apply_daily_cost(db, account, daily_cost)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    logger.info("账号 %s 每日扣费设为 %s", account.phone, value)
+    return JSONResponse(
+        {
+            "ok": True,
+            "daily_cost": services.to_float(account.daily_cost),
+            "current_daily": services.to_float(services.daily_amount(account, date.today())),
+        }
+    )
+
+
 @app.get("/api/accounts")
 def api_accounts(db: Session = Depends(get_db)):
     accounts = db.query(Account).order_by(Account.phone).all()
@@ -1316,3 +1442,35 @@ def _parse_datetime(value: str) -> datetime | None:
         except ValueError:
             continue
     return None
+
+
+def _suggestion_payload(suggestion: dict) -> dict:
+    """把 services.suggest_daily_cost 的结果转成能直接给前端用的 JSON。"""
+    intervals = []
+    for item in suggestion.get("intervals") or []:
+        intervals.append(
+            {
+                "from_day": item["from_day"],
+                "to_day": item["to_day"],
+                "days": item["days"],
+                "balance_from": services.to_float(item["balance_from"]),
+                "balance_to": services.to_float(item["balance_to"]),
+                "recharged": services.to_float(item["recharged"]),
+                "charged": services.to_float(item["charged"]),
+                "implied_daily": services.to_float(item["implied_daily"]),
+                "anomaly": item["anomaly"],
+            }
+        )
+    candidate = suggestion.get("candidate")
+    return {
+        "ok": bool(suggestion.get("ok")),
+        "reason": suggestion.get("reason", ""),
+        "intervals": intervals,
+        "daily": services.to_float(candidate) if candidate is not None else None,
+        "note": "",
+        "anomaly": any(item["anomaly"] for item in intervals),
+        "source": "formula",
+        "consistent": bool(suggestion.get("consistent")),
+        "current_daily": services.to_float(suggestion.get("current_daily") or 0),
+        "formula_daily": services.to_float(suggestion.get("formula_daily") or 0),
+    }

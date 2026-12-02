@@ -34,6 +34,7 @@ TABLE_MODELS = {
     "daily_incomes": "DailyIncome",
     "transactions": "Transaction",
     "reminders": "Reminder",
+    "balance_corrections": "BalanceCorrection",
     "users": "User",
     "app_settings": "AppSetting",
 }
