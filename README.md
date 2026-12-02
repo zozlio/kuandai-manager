@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/zozlio/kuandai-manager/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/zozlio/kuandai-manager/actions/workflows/docker-publish.yml)
 [![Release](https://img.shields.io/github/v/release/zozlio/kuandai-manager?color=blue)](https://github.com/zozlio/kuandai-manager/releases)
-![version](https://img.shields.io/badge/version-1.2.0-blue)
+![version](https://img.shields.io/badge/version-1.3.0-blue)
 ![python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![docker](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -16,13 +16,13 @@
 
 给宽带代办点 / 运维人员用：把每个电话号码绑定的宽带账号、注册码、注册人、注册时间、套餐费和剩余金额集中记下来，系统**每天按套餐自动扣一点余额**、余额不够自动生成催缴提醒，还能直接用大白话问 AI、传一张收益截图让 AI 帮你记账。
 
-**当前版本 v1.2.0** ｜ 改动明细与升级步骤见 [CHANGELOG.md](CHANGELOG.md)
+**当前版本 v1.3.0** ｜ 改动明细与升级步骤见 [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
 ## 目录
 
-- [v1.2.0 更新亮点](#v120-更新亮点)
+- [v1.3.0 更新亮点](#v130-更新亮点)
 - [功能一览](#功能一览)
 - [快速开始](#快速开始)
 - [在页面上配置 AI](#在页面上配置-ai推荐)
@@ -39,19 +39,19 @@
 
 ---
 
-## v1.2.0 更新亮点
+## v1.3.0 更新亮点
 
 > 完整清单、行为改动和注意事项见 [CHANGELOG.md](CHANGELOG.md)。
 
 | | 改动 | 一句话说明 |
 |---|---|---|
-| 🎨 | **全新 v2 界面** | 玻璃拟态 + 深色霓虹 + 背景浮动光球；KPI 卡片 3D 景深、数字滚动、图表动效增强；尊重系统「减少动态效果」设置，开了就自动降级 |
-| 🔍 | **AI 识图链路修通** | 从「识别」一路修到「匹配 → 回填」：以**节点号**为主键识别、命中多条绝不静默选一条、每行可手动选账号、无日期默认「昨天」、429/503 自动重试、超时给中文提示 |
-| ✏️ | **宽带账号改为可编辑** | 以前建完就锁死，现在可以改；带唯一性校验，改成别人占用的号码会被拒绝 |
-| 🧹 | **三处入口下线** | 分组功能、安装地址、手动「发起催缴」入口全部移除。**自动扣费和余额不足自动催缴原样保留**；相关数据库表和字段**刻意保留不删**，不会丢历史数据 |
-| 🐛 | **修掉首页底部 JS 乱码** | 首页 / 基础模板里的脚本曾被重复注入 2–3 次，泄漏成页面文本，已清理为各 1 份 |
-| ⚙️ | **识图可调参数** | 新增 `VISION_TIMEOUT`（默认 300 秒）与 `AI_MAX_TOKENS`（默认 8192），识别超时 / 截断都会给出明确提示 |
-| ✅ | **回归测试 69 → 82 项** | 全绿；v1.1.0 → v1.2.0 **不需要数据迁移**，换镜像重启即可 |
+| 💰 | **余额对账** | 平台上的余额才是真的：三点菜单或详情页「修正余额」，差额自动记一笔「对账」流水，余额提醒同步重算；累计充值与本月已扣一律不动 |
+| 📐 | **推算真实日扣费并一键固定** | 按（前次真实余额 − 本次真实余额 + 期间充值）÷ 间隔天数反推；固定后 30 天和 31 天的月扣一样多，月度漂移消失；AI 只复核不算数，未配置接口自动降级 |
+| 🐛 | **台账三点菜单点不动修好了** | 行入场动画保留终态产生层叠上下文，菜单被表格文字盖住；现终态归零 + 兜底提层 + 靠近底部自动上翻 |
+| 🧱 | **机房页菜单不再挤出滚动条** | 菜单合并为全站共享组件，挂 body、按视口 fixed 定位、右对齐，不再被表格滚动容器裁剪 |
+| 🎨 | **拆除「酷炫 v2」视觉层** | 三份逐字重复 CSS、浮动光球、切换面纱、图表死引用渐变（柱子被盖成纯黑）全部移除；logo 三种蓝归一为品牌蓝，回归苹果风安静底子 |
+| ✏️ | **文案精简 4 处** | 「今日每日扣费」→「今日扣费」等；搜索框提示由 7 个字段精简为 4 个 |
+| ✅ | **回归测试 82 → 121 项** | 全绿；**不需要数据迁移**，启动自动建 `balance_corrections` 表，旧账号、旧余额、旧流水一个字不用改 |
 
 ---
 
@@ -340,6 +340,24 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```bash
 cp -a /vol1/1000/docker/kuandai-data /vol1/1000/docker/kuandai-data-backup
 ```
+
+### v1.2.0 → v1.3.0（不需要数据迁移）
+
+只新增了一张 `balance_corrections` 对账表，新版本第一次启动自动建出来，**旧账号、旧余额、旧流水一个字不用改**：
+
+```bash
+docker pull ghcr.io/zozlio/kuandai-manager:latest
+
+docker stop kuandai-manager && docker rm kuandai-manager
+docker run -d --name kuandai-manager --restart unless-stopped \
+  -p 18080:8080 \
+  -v /vol1/1000/docker/kuandai-data:/data \
+  -e TZ=Asia/Shanghai \
+  kuandai-manager:latest
+```
+
+> 数据目录**原样挂回去，不要动里面的文件**。老账号的「每日扣费」依旧按月费分摊（该字段为空），
+> 想消除月度漂移的话，对账两次后点「固定每日扣费」即可；v1.2.0 的「酷炫 v2」视觉层已按本站审计结论移除，界面回归安静底子。
 
 ### v1.1.0 → v1.2.0（不需要数据迁移）
 
